@@ -531,7 +531,12 @@ impl<T: Copy> Iterator for IntoRangeIter<T> {
 impl<T: Copy + Ord> RangeIterator<T> for IntoRangeIter<T> {
     #[inline]
     fn seek_end_ge(&mut self, n: &T) -> Option<Range<T>> {
-        self.pos = self.ranges.partition_point(|range| &range.end < n);
+        // Only search the not-yet-yielded tail. Searching the whole vector
+        // would let the cursor move backwards onto a range that was already
+        // yielded; `UnionIter`'s merge loop treats that re-yield as progress
+        // and spins forever (e.g. the `|` operator on adjacent sets).
+        let start = self.pos.min(self.ranges.len());
+        self.pos = start + self.ranges[start..].partition_point(|range| &range.end < n);
         self.next()
     }
 }
@@ -1021,7 +1026,7 @@ mod tests {
     use super::*;
     use crate::{
         ops::Index,
-        test::{Set, TEST_DOMAIN_SIZE, Universe},
+        test::{Set, TEST_DOMAIN_SIZE, Universe, assert_pairwise},
     };
 
     #[test]
@@ -1197,6 +1202,35 @@ mod tests {
             got |= RangeSet::from(b.to_vec());
             assert_eq!(got, RangeSet::from(want.to_vec()), "{a:?} |= {b:?}");
         }
+    }
+
+    /// Regression: the owned iterator must not rewind onto ranges it has
+    /// already yielded. A rewind makes `UnionIter`'s merge loop spin forever.
+    #[test]
+    fn test_into_range_iter_seek_end_ge_is_monotonic() {
+        let mut iter = RangeSet::from(vec![0..2usize, 4..6]).into_range_iter();
+        assert_eq!(iter.next(), Some(0..2));
+        // Seeking a boundary equal to the consumed range's end must move
+        // forward, not re-yield `0..2`.
+        assert_eq!(iter.seek_end_ge(&2), Some(4..6));
+
+        let mut iter = RangeSet::from(vec![0..2usize, 4..6]).into_range_iter();
+        assert_eq!(iter.next(), Some(0..2));
+        assert_eq!(iter.next(), Some(4..6));
+        assert_eq!(iter.seek_end_ge(&6), None);
+    }
+
+    /// The `|` operator on owned sets drives `IntoRangeIter` on both sides.
+    /// Exercise it exhaustively against the bitset oracle so the merge path
+    /// (adjacent/overlapping/contained runs) is covered deterministically.
+    #[test]
+    fn test_union_owned_range_sets() {
+        assert_pairwise(
+            TEST_DOMAIN_SIZE,
+            |a, b| (RangeSet::from_range_iter(a), RangeSet::from_range_iter(b)),
+            |a, b| a | b,
+            |a, b| a | b,
+        );
     }
 
     /// `difference_mut` branches: split, trim, full cover, multi-span, no-op.
