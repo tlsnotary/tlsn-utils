@@ -17,6 +17,7 @@
 mod active;
 mod cleanup;
 mod closing;
+mod flow_control;
 mod rtt;
 mod stream;
 mod user_id;
@@ -35,6 +36,7 @@ use std::{
 
 pub use active::Handle;
 pub(crate) use active::{Action, StreamCommand, StreamRegistry};
+pub(crate) use flow_control::ConnectionFlowController;
 pub use stream::Stream;
 
 /// The connection identifier.

@@ -1,9 +1,8 @@
 use std::{cmp, sync::Arc};
 
-use parking_lot::Mutex;
 use web_time::Instant;
 
-use crate::{Config, DEFAULT_CREDIT, connection::rtt::Rtt};
+use crate::{Config, connection::rtt::Rtt};
 
 #[derive(Debug)]
 pub(crate) struct FlowController {
@@ -11,8 +10,6 @@ pub(crate) struct FlowController {
     last_window_update: Instant,
     /// See [`Connection::rtt`].
     rtt: Rtt,
-    /// See [`Connection::accumulated_max_stream_windows`].
-    accumulated_max_stream_windows: Arc<Mutex<usize>>,
     receive_window: u32,
     max_receive_window: u32,
     send_window: u32,
@@ -22,17 +19,16 @@ impl FlowController {
     pub(crate) fn new(
         receive_window: u32,
         send_window: u32,
-        accumulated_max_stream_windows: Arc<Mutex<usize>>,
         rtt: Rtt,
         config: Arc<Config>,
     ) -> Self {
+        let max_receive_window = config.stream_window();
         Self {
             receive_window,
             send_window,
             config,
             rtt,
-            accumulated_max_stream_windows,
-            max_receive_window: DEFAULT_CREDIT,
+            max_receive_window,
             last_window_update: Instant::now(),
         }
     }
@@ -77,38 +73,33 @@ impl FlowController {
         //
         // For simplicity `max_receive_window` is never decreased.
         //
+        // The connection-wide receive window is the hard memory bound; per-stream
+        // windows are fairness caps, so a stream's maximum is bounded by the
+        // configured connection window.
+        //
         // This implementation is heavily influenced by QUIC. See document below for
         // rational on the above strategy.
         //
         // https://docs.google.com/document/d/1F2YfdDXKpy20WVKJueEf4abn_LVZHhMUMS5gX6Pgjl4/edit?usp=sharing
-        if self
-            .rtt
-            .get()
-            .map(|rtt| self.last_window_update.elapsed() < rtt * 2)
-            .unwrap_or(false)
+        if self.config.stream_receive_window.is_none()
+            && self
+                .rtt
+                .get()
+                .map(|rtt| self.last_window_update.elapsed() < rtt * 2)
+                .unwrap_or(false)
         {
-            let mut accumulated_max_stream_windows = self.accumulated_max_stream_windows.lock();
-
             // Ideally one can just double it:
-            let new_max = self.max_receive_window.saturating_mul(2);
+            let doubled = self.max_receive_window.saturating_mul(2);
 
-            // But one has to consider the configured connection limit:
-            let new_max = {
-                let connection_limit: usize = self.max_receive_window as usize +
-                    // the overall configured conneciton limit
-                    (self.config.max_connection_receive_window.unwrap_or(usize::MAX)
-                    // minus the minimum amount of window guaranteed to each stream
-                    .saturating_sub(self.config.max_num_streams.saturating_mul(DEFAULT_CREDIT as usize))
-                    // minus the amount of bytes beyond the minimum amount (`DEFAULT_CREDIT`)
-                    // already allocated by this and other streams on the connection.
-                    .saturating_sub(*accumulated_max_stream_windows));
-
-                cmp::min(new_max, connection_limit.try_into().unwrap_or(u32::MAX))
-            };
-
-            // Account for the additional credit on the accumulated connection counter.
-            *accumulated_max_stream_windows += (new_max - self.max_receive_window) as usize;
-            drop(accumulated_max_stream_windows);
+            // But one has to consider the configured connection limit, without
+            // shrinking a window that already exceeds it (e.g. when the global
+            // budget is smaller than the initial per-stream credit).
+            let connection_limit = self
+                .config
+                .max_connection_receive_window
+                .map(|n| cmp::min(n, u32::MAX as usize) as u32)
+                .unwrap_or(u32::MAX);
+            let new_max = cmp::min(doubled, cmp::max(connection_limit, self.max_receive_window));
 
             log::debug!(
                 "old window_max: {} mb, new window_max: {} mb",
@@ -137,9 +128,13 @@ impl FlowController {
             return;
         }
 
-        let config = &self.config;
         let rtt = self.rtt.get();
-        let accumulated_max_stream_windows = *self.accumulated_max_stream_windows.lock();
+        let stream_window = self.config.stream_window();
+        let connection_limit = self
+            .config
+            .max_connection_receive_window
+            .map(|n| cmp::min(n, u32::MAX as usize) as u32)
+            .unwrap_or(u32::MAX);
 
         assert!(
             buffer_len <= self.max_receive_window as usize,
@@ -150,24 +145,12 @@ impl FlowController {
             "The current window never exceeds the maximum."
         );
         assert!(
-            (self.max_receive_window - DEFAULT_CREDIT) as usize
-                <= config
-                    .max_connection_receive_window
-                    .unwrap_or(usize::MAX)
-                    .saturating_sub(
-                        config
-                            .max_num_streams
-                            .saturating_mul(DEFAULT_CREDIT as usize)
-                    ),
-            "The maximum never exceeds its maximum portion of the configured connection limit."
-        );
-        assert!(
-            (self.max_receive_window - DEFAULT_CREDIT) as usize <= accumulated_max_stream_windows,
-            "The amount by which the stream maximum exceeds DEFAULT_CREDIT is tracked in accumulated_max_stream_windows."
+            self.max_receive_window <= cmp::max(stream_window, connection_limit),
+            "The per-stream maximum never exceeds the configured window limit."
         );
         if rtt.is_none() {
             assert_eq!(
-                self.max_receive_window, DEFAULT_CREDIT,
+                self.max_receive_window, stream_window,
                 "The maximum is only increased iff an rtt measurement is available."
             );
         }
@@ -184,11 +167,12 @@ impl FlowController {
             .expect("not exceed send window");
     }
 
-    pub(crate) fn increase_send_window_by(&mut self, i: u32) {
-        self.send_window = self
-            .send_window
-            .checked_add(i)
-            .expect("send window not to exceed u32");
+    pub(crate) fn increase_send_window_by(&mut self, i: u32) -> bool {
+        let Some(next) = self.send_window.checked_add(i) else {
+            return false;
+        };
+        self.send_window = next;
+        true
     }
 
     pub(crate) fn receive_window(&self) -> u32 {
@@ -200,20 +184,6 @@ impl FlowController {
             .receive_window
             .checked_sub(i)
             .expect("not exceed receive window");
-    }
-}
-
-impl Drop for FlowController {
-    fn drop(&mut self) {
-        let mut accumulated_max_stream_windows = self.accumulated_max_stream_windows.lock();
-
-        debug_assert!(
-            *accumulated_max_stream_windows >= (self.max_receive_window - DEFAULT_CREDIT) as usize,
-            "{accumulated_max_stream_windows} {}",
-            self.max_receive_window
-        );
-
-        *accumulated_max_stream_windows -= (self.max_receive_window - DEFAULT_CREDIT) as usize;
     }
 }
 
@@ -235,9 +205,6 @@ mod tests {
             Self {
                 controller: FlowController {
                     config: self.controller.config.clone(),
-                    accumulated_max_stream_windows: Arc::new(Mutex::new(
-                        *self.controller.accumulated_max_stream_windows.lock(),
-                    )),
                     rtt: self.controller.rtt.clone(),
                     last_window_update: self.controller.last_window_update,
                     receive_window: self.controller.receive_window,
@@ -254,39 +221,32 @@ mod tests {
             let config = Arc::new(Config::arbitrary(g));
             let rtt = Rtt::arbitrary(g);
 
-            // Compute in u64 so this does not overflow on 32-bit targets (e.g. wasm32).
-            let min_required = (config.max_num_streams as u64 * DEFAULT_CREDIT as u64)
-                .min(usize::MAX as u64) as usize;
-            let max_connection_minus_default = config
+            let initial_window = config.stream_window();
+            let connection_limit = config
                 .max_connection_receive_window
-                .unwrap_or(usize::MAX)
-                .saturating_sub(min_required);
-
-            let max_receive_window = if rtt.get().is_none() {
-                DEFAULT_CREDIT
-            } else {
-                g.gen_range(
-                    DEFAULT_CREDIT
-                        ..(DEFAULT_CREDIT as usize)
-                            .saturating_add(max_connection_minus_default)
-                            .try_into()
-                            .unwrap_or(u32::MAX)
-                            .saturating_add(1),
-                )
-            };
+                .map(|n| cmp::min(n, u32::MAX as usize) as u32)
+                .unwrap_or(u32::MAX);
+            let max_receive_window =
+                if rtt.get().is_none() || config.stream_receive_window.is_some() {
+                    initial_window
+                } else {
+                    let upper = cmp::max(initial_window, connection_limit);
+                    if upper == initial_window {
+                        initial_window
+                    } else if upper == u32::MAX {
+                        g.gen_range(initial_window..u32::MAX)
+                    } else {
+                        g.gen_range(initial_window..(upper + 1))
+                    }
+                };
             let receive_window = g.gen_range(0..max_receive_window);
             let buffer_len = g.gen_range(0..max_receive_window as usize);
-            let accumulated_max_stream_windows = Arc::new(Mutex::new(g.gen_range(
-                (max_receive_window - DEFAULT_CREDIT) as usize
-                    ..max_connection_minus_default.saturating_add(1),
-            )));
             let last_window_update =
                 Instant::now() - Duration::from_secs(g.gen_range(0..(60 * 60 * 24)));
             let send_window = g.gen_range(0..u32::MAX);
 
             Self {
                 controller: FlowController {
-                    accumulated_max_stream_windows,
                     rtt,
                     last_window_update,
                     config,

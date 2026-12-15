@@ -57,15 +57,19 @@ Data frames carry stream payload. The Length field specifies the number of paylo
 
 **Constraints:**
 - Length MUST NOT exceed the receiver's available stream receive window.
+- Length MUST NOT exceed the receiver's available connection receive window.
 - Length MUST NOT exceed `1,048,576` bytes (1 MiB).
 
 ### 3.2 Window Update Frame (Type 0x01)
 
-Window Update frames adjust the sender's view of the receiver's available receive window. The Length field contains the number of bytes to add to the stream's receive window.
+Window Update frames adjust the sender's view of the receiver's available receive window. The Length field contains the number of bytes to add to the window.
+
+For a non-zero Stream ID, the credit is added to that stream's send window. For the zero (session) Stream ID, the credit is added to the connection-wide send window shared by all streams.
 
 **Constraints:**
 - Length of `0` is valid but has no effect.
 - The resulting window MUST NOT exceed `2^32 - 1` bytes.
+- The connection-wide send window is bounded by the configured connection receive window.
 
 ### 3.3 Ping Frame (Type 0x02)
 
@@ -154,8 +158,9 @@ a stream.
 1. If the Stream ID is already known, this is a simultaneous open: process the
    frame normally against the existing stream.
 2. Otherwise create the stream. The body of an opening frame MUST NOT exceed the
-   default credit, as it precedes any window negotiation; a larger body is a
-   protocol violation and MUST be answered with GoAway (Protocol Error).
+   configured initial per-stream window, as it precedes any window negotiation;
+   a larger body is a protocol violation and MUST be answered with GoAway
+   (Protocol Error).
 3. If the stream limit would be exceeded, send GoAway with Internal Error.
 
 **When receiving any other frame for an unknown Stream ID:**
@@ -211,20 +216,35 @@ RST immediately terminates a stream from any state. Both sides SHOULD release st
 
 ## 6. Flow Control
 
-MUX implements per-stream flow control using a credit-based window mechanism.
+MUX implements credit-based flow control at both the connection level and the stream level. The connection-wide receive window is the hard memory bound shared by all streams; per-stream windows provide fairness and scheduling caps.
 
 ### 6.1 Stream Receive Window
 
-Each stream maintains an independent receive window representing the number of bytes the receiver is willing to buffer.
+Each stream maintains an independent receive window representing the number of bytes the receiver is willing to accept on that stream.
 
-**Initial window size:** 262,144 bytes (256 KiB)
+**Initial window size:** 262,144 bytes (256 KiB) by default, configurable via
+the connection configuration and required to match on both peers. When a fixed
+stream window is configured, per-stream auto-tuning is disabled.
 
 **Behavior:**
-- Senders MUST NOT send more data than the receiver's advertised window.
-- Each byte of Data payload consumes one byte of window.
-- Window Update frames replenish the window.
+- Senders MUST NOT send more data than both the stream's advertised window and the connection-wide window permit.
+- Each byte of Data payload consumes one byte of connection window and one byte of stream window.
+- Window Update frames replenish the stream window.
 
-### 6.2 Window Updates
+### 6.2 Connection Receive Window
+
+Each direction of a connection has a single receive window shared by all streams.
+
+**Default size:** 4,194,304 bytes (4 MiB), configurable. Both peers MUST configure the same value.
+
+**Behavior:**
+- Total bytes in flight or buffered across all streams MUST NOT exceed the connection receive window.
+- Each byte of Data payload consumes one byte of connection window.
+- Application reads (and discarding buffered data when a stream is dropped) replenish the connection window.
+- Connection credit is returned using Window Update frames with the zero (session) Stream ID.
+- The sum of per-stream windows MAY exceed the connection window because stream windows are caps, not independent memory reservations.
+
+### 6.3 Window Updates
 
 Receivers send Window Update frames to grant additional receive capacity.
 
@@ -232,17 +252,9 @@ Receivers send Window Update frames to grant additional receive capacity.
 - Implementations SHOULD send Window Update when approximately half the window has been consumed.
 - Implementations MAY batch window updates for efficiency.
 
-### 6.3 Connection-Level Window Limit
-
-Implementations SHOULD enforce a connection-level limit on the total receive window across all streams.
-
-**Recommended limit:** 1,073,741,824 bytes (1 GiB)
-
-This prevents a peer from opening many streams to exhaust memory.
-
 ### 6.4 Automatic Window Tuning
 
-Implementations MAY automatically increase stream receive windows based on observed throughput and round-trip time.
+Implementations MAY automatically increase stream receive windows based on observed throughput and round-trip time, bounded by the configured connection receive window.
 
 ## 7. Session Management
 
@@ -302,9 +314,9 @@ Upon detecting a protocol violation, implementations MUST:
 | Constant | Value | Description |
 |----------|-------|-------------|
 | Header Size | 14 bytes | Fixed frame header size |
-| Default Receive Window | 262,144 bytes (256 KiB) | Initial per-stream receive window |
+| Default Receive Window | 262,144 bytes (256 KiB) | Configurable initial per-stream receive window |
 | Max Frame Payload | 1,048,576 bytes (1 MiB) | Maximum Data frame payload |
-| Recommended Connection Window | 1,073,741,824 bytes (1 GiB) | Maximum total receive window |
+| Default Connection Window | 4,194,304 bytes (4 MiB) | Shared connection-wide receive budget |
 
 ## 10. Security Considerations
 

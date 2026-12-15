@@ -19,7 +19,7 @@ use futures::{
     AsyncReadExt, AsyncWriteExt, FutureExt,
 };
 use quickcheck::QuickCheck;
-use std::{panic::panic_any, pin::pin};
+use std::{panic::panic_any, pin::pin, task::Poll};
 use test_harness::*;
 use tlsn_mux::{Config, Connection, ConnectionError, StreamId, Traffic, DEFAULT_CREDIT};
 use tokio::{net::TcpStream, task};
@@ -105,15 +105,15 @@ fn prop_config_send_recv_multi() {
         futures::future::join(server, client).await;
     }
 
-    fn prop(msgs: Vec<Msg>, TestConfig(cfg1): TestConfig, TestConfig(cfg2): TestConfig) {
+    fn prop(msgs: Vec<Msg>, TestConfig(cfg): TestConfig) {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run_test(msgs, cfg1, cfg2));
+            .block_on(run_test(msgs, cfg.clone(), cfg));
     }
 
-    QuickCheck::new().quickcheck(prop as fn(_, _, _) -> _)
+    QuickCheck::new().quickcheck(prop as fn(_, _) -> _)
 }
 
 #[test]
@@ -533,19 +533,20 @@ fn prop_config_send_recv_single() {
         Ok(())
     }
 
-    fn prop(msgs: Vec<Msg>, TestConfig(cfg1): TestConfig, TestConfig(cfg2): TestConfig) {
-        // Use multi-threaded runtime so task::spawn works
+    fn prop(msgs: Vec<Msg>, TestConfig(cfg): TestConfig) {
+        // Use multi-threaded runtime so task::spawn works. Both peers must use
+        // the same connection/stream window configuration.
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run_test(msgs, cfg1, cfg2))
+            .block_on(run_test(msgs, cfg.clone(), cfg))
             .unwrap();
     }
 
     QuickCheck::new()
         .tests(10)
-        .quickcheck(prop as fn(_, _, _) -> _)
+        .quickcheck(prop as fn(_, _) -> _)
 }
 
 /// This test simulates two endpoints of a multiplexer connection which may be
@@ -2358,5 +2359,286 @@ fn oversized_opening_frame_is_protocol_error() {
     assert!(
         contains_go_away(&out[..n]),
         "an oversized opening frame should be answered with GoAway"
+    );
+}
+
+/// All streams share one connection-wide send/receive budget. Even though each
+/// stream's own 256 KiB cap could hold much more, the combined bytes in flight
+/// and buffered across all streams cannot exceed the configured connection
+/// window. Reading returns connection credit via a session WindowUpdate and
+/// unblocks a writer waiting on that shared budget.
+#[test]
+fn connection_window_bounds_all_streams_and_reads_replenish_it() {
+    let _ = env_logger::try_init();
+
+    const BUDGET: usize = 128 * 1024;
+    let cfg = Config::builder()
+        .max_connection_receive_window(Some(BUDGET))
+        .max_num_streams(8)
+        .build()
+        .expect("connection budget may be smaller than the per-stream cap");
+
+    let (server_endpoint, client_endpoint) = futures_ringbuf::Endpoint::pair(1 << 20, 1 << 20);
+    let mut server = Connection::new(server_endpoint, cfg.clone());
+    let mut client = Connection::new(client_endpoint, cfg);
+
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+
+    let mut s1 = client.new_stream(b"s1").unwrap();
+    let mut s2 = client.new_stream(b"s2").unwrap();
+    let mut s3 = client.new_stream(b"s3").unwrap();
+
+    let mut server_s1 = server.new_stream(b"s1").unwrap();
+    let mut server_s2 = server.new_stream(b"s2").unwrap();
+    let _server_s3 = server.new_stream(b"s3").unwrap();
+
+    fn write_all_ready(
+        stream: &mut tlsn_mux::Stream,
+        mut data: &[u8],
+        cx: &mut std::task::Context<'_>,
+    ) {
+        while !data.is_empty() {
+            match pin!(&mut *stream).poll_write(cx, data) {
+                std::task::Poll::Ready(Ok(0)) => panic!("zero-length write progress"),
+                std::task::Poll::Ready(Ok(n)) => data = &data[n..],
+                other => panic!("expected ready write, got {other:?}"),
+            }
+        }
+    }
+
+    // Each stream is well under its 256 KiB per-stream cap, but together they
+    // consume the entire 128 KiB connection budget.
+    let half = vec![0xA5u8; BUDGET / 2];
+    write_all_ready(&mut s1, &half, &mut cx);
+    write_all_ready(&mut s2, &half, &mut cx);
+
+    // The third stream has plenty of stream credit but no shared connection
+    // credit left.
+    assert!(
+        matches!(pin!(&mut s3).poll_write(&mut cx, b"blocked"), Poll::Pending),
+        "connection budget must block writes once exhausted across streams"
+    );
+
+    // Deliver everything to the server buffers, then read one stream dry.
+    for _ in 0..500 {
+        let _ = client.poll(&mut cx);
+        let _ = server.poll(&mut cx);
+    }
+
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut read_total = 0;
+    while read_total < BUDGET / 2 {
+        match pin!(&mut server_s1).poll_read(&mut cx, &mut buf) {
+            Poll::Ready(Ok(0)) => panic!("unexpected EOF"),
+            Poll::Ready(Ok(n)) => read_total += n,
+            other => panic!("expected buffered data, got {other:?}"),
+        }
+    }
+    assert_eq!(read_total, BUDGET / 2);
+
+    // Consuming half the connection budget returns credit via a session
+    // WindowUpdate; drive both peers so it reaches the sender and wakes the
+    // blocked third stream. The second stream remains unread, so only the
+    // consumed half is refunded.
+    for _ in 0..500 {
+        let _ = server.poll(&mut cx);
+        let _ = client.poll(&mut cx);
+    }
+
+    match pin!(&mut s3).poll_write(&mut cx, b"ok") {
+        Poll::Ready(Ok(2)) => {}
+        other => panic!("connection credit should have been replenished, got {other:?}"),
+    }
+    // Only the refunded half is available again: after the two bytes just sent,
+    // the rest of a half-budget write must block on the remaining half held by
+    // the unread first stream.
+    let payload = vec![0u8; BUDGET / 2];
+    let mut sent = 0usize;
+    while sent < payload.len() {
+        match pin!(&mut s3).poll_write(&mut cx, &payload[sent..]) {
+            Poll::Ready(Ok(n)) if n > 0 => sent += n,
+            Poll::Pending => break,
+            other => panic!("unexpected write outcome: {other:?}"),
+        }
+    }
+    assert_eq!(
+        sent,
+        BUDGET / 2 - 2,
+        "refund must be limited to the consumed half of the connection budget"
+    );
+
+    // The unread second stream still holds the other half.
+    let mut buf = vec![0u8; 4096];
+    assert!(matches!(
+        pin!(&mut server_s2).poll_read(&mut cx, &mut buf),
+        Poll::Ready(Ok(n)) if n > 0
+    ));
+}
+
+/// Dropping an unread stream frees its buffered bytes, so the connection
+/// receive credit for those bytes must be returned rather than permanently
+/// leaked from the shared budget.
+#[test]
+fn dropping_unread_stream_returns_connection_credit() {
+    let _ = env_logger::try_init();
+
+    const BUDGET: usize = 128 * 1024;
+    let cfg = Config::builder()
+        .max_connection_receive_window(Some(BUDGET))
+        .max_num_streams(8)
+        .build()
+        .expect("valid config");
+
+    let (server_endpoint, client_endpoint) = futures_ringbuf::Endpoint::pair(1 << 20, 1 << 20);
+    let mut server = Connection::new(server_endpoint, cfg.clone());
+    let mut client = Connection::new(client_endpoint, cfg);
+
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+
+    let mut a = client.new_stream(b"a").unwrap();
+    let mut b = client.new_stream(b"b").unwrap();
+    let mut c = client.new_stream(b"c").unwrap();
+
+    let server_a = server.new_stream(b"a").unwrap();
+    let _server_b = server.new_stream(b"b").unwrap();
+    let _server_c = server.new_stream(b"c").unwrap();
+
+    fn write_all_ready(
+        stream: &mut tlsn_mux::Stream,
+        mut data: &[u8],
+        cx: &mut std::task::Context<'_>,
+    ) {
+        while !data.is_empty() {
+            match pin!(&mut *stream).poll_write(cx, data) {
+                Poll::Ready(Ok(n)) if n > 0 => data = &data[n..],
+                other => panic!("expected ready write, got {other:?}"),
+            }
+        }
+    }
+
+    let half = vec![0x5Au8; BUDGET / 2];
+    write_all_ready(&mut a, &half, &mut cx);
+    write_all_ready(&mut b, &half, &mut cx);
+    assert!(matches!(
+        pin!(&mut c).poll_write(&mut cx, b"wait"),
+        Poll::Pending
+    ));
+
+    // Deliver both halves to the server without reading either stream.
+    for _ in 0..500 {
+        let _ = client.poll(&mut cx);
+        let _ = server.poll(&mut cx);
+    }
+
+    // Dropping the unread stream frees half the connection budget.
+    drop(server_a);
+    for _ in 0..500 {
+        let _ = server.poll(&mut cx);
+        let _ = client.poll(&mut cx);
+    }
+
+    match pin!(&mut c).poll_write(&mut cx, b"done") {
+        Poll::Ready(Ok(4)) => {}
+        other => panic!("dropping an unread stream should return connection credit, got {other:?}"),
+    }
+}
+
+/// The initial per-stream window is configurable at connection creation and
+/// applies to both send and receive directions. Setting it larger than the
+/// default lets a single stream burst without waiting for auto-tuning; setting
+/// it smaller caps that stream even when the shared connection budget is larger.
+#[test]
+fn configured_stream_window_sets_initial_per_stream_credit() {
+    let _ = env_logger::try_init();
+
+    const STREAM_WINDOW: usize = 512 * 1024;
+    let cfg = Config::builder()
+        .stream_receive_window(Some(STREAM_WINDOW))
+        .max_connection_receive_window(Some(2 * STREAM_WINDOW))
+        .split_send_size(STREAM_WINDOW)
+        .max_num_streams(4)
+        .build()
+        .expect("valid config");
+
+    let (server_endpoint, client_endpoint) = futures_ringbuf::Endpoint::pair(2 << 20, 2 << 20);
+    let mut server = Connection::new(server_endpoint, cfg.clone());
+    let mut client = Connection::new(client_endpoint, cfg);
+
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+
+    let mut client_stream = client.new_stream(b"configured").unwrap();
+    let mut server_stream = server.new_stream(b"configured").unwrap();
+
+    let payload = vec![0x3Cu8; STREAM_WINDOW];
+    match pin!(&mut client_stream).poll_write(&mut cx, &payload) {
+        Poll::Ready(Ok(n)) => assert_eq!(n, STREAM_WINDOW),
+        other => panic!("configured initial window should allow the burst, got {other:?}"),
+    }
+    assert!(
+        matches!(
+            pin!(&mut client_stream).poll_write(&mut cx, b"x"),
+            Poll::Pending
+        ),
+        "configured fixed stream window should cap the stream despite spare connection budget"
+    );
+
+    for _ in 0..200 {
+        let _ = client.poll(&mut cx);
+        let _ = server.poll(&mut cx);
+    }
+
+    let mut received = vec![0u8; STREAM_WINDOW];
+    let mut total = 0;
+    while total < STREAM_WINDOW {
+        match pin!(&mut server_stream).poll_read(&mut cx, &mut received[total..]) {
+            Poll::Ready(Ok(0)) => panic!("unexpected EOF"),
+            Poll::Ready(Ok(n)) => total += n,
+            other => panic!("expected configured-window payload, got {other:?}"),
+        }
+    }
+    assert_eq!(total, STREAM_WINDOW);
+    assert_eq!(received, payload);
+}
+
+/// A single frame larger than the connection receive window is a protocol
+/// violation even when it fits within the stream's own 256 KiB window.
+#[test]
+fn data_exceeding_connection_window_is_protocol_error() {
+    let _ = env_logger::try_init();
+
+    const BUDGET: usize = 64 * 1024;
+    let cfg = Config::builder()
+        .max_connection_receive_window(Some(BUDGET))
+        .build()
+        .expect("valid config");
+    let (mut peer, endpoint) = futures_ringbuf::Endpoint::pair(1 << 20, 1 << 20);
+    let mut conn = Connection::new(endpoint, cfg);
+
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+
+    let body = vec![0u8; BUDGET + 1];
+    let frame = raw_frame(
+        TAG_DATA,
+        FLAG_SYN,
+        body.len() as u32,
+        StreamId::new(b"bigconn"),
+        &body,
+    );
+    futures::executor::block_on(peer.write_all(&frame)).unwrap();
+
+    for _ in 0..200 {
+        let _ = conn.poll(&mut cx);
+    }
+
+    let mut out = vec![0u8; 4096];
+    let n = futures::executor::block_on(peer.read(&mut out)).unwrap();
+    assert_eq!(
+        go_away_code(&out[..n]),
+        Some(1),
+        "exceeding the connection receive window should report a protocol error"
     );
 }

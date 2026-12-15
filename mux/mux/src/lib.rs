@@ -44,9 +44,11 @@ pub use crate::{
 
 const KIB: usize = 1024;
 const MIB: usize = KIB * 1024;
-const GIB: usize = MIB * 1024;
 
 pub const DEFAULT_CREDIT: u32 = 256 * KIB as u32;
+
+/// Default connection-wide receive budget, shared by all streams.
+const DEFAULT_CONNECTION_RECEIVE_WINDOW: usize = 4 * MIB;
 
 pub type Result<T> = std::result::Result<T, ConnectionError>;
 
@@ -66,8 +68,8 @@ const DEFAULT_SPLIT_SEND_SIZE: usize = 16 * KIB;
 ///
 /// The default configuration values are as follows:
 ///
-/// - max. for the total receive window size across all streams of a connection
-///   = 1 GiB
+/// - connection-wide receive window = 4 MiB
+/// - stream receive window = auto-tuned from 256 KiB up to the connection window
 /// - max. number of streams = 512
 /// - read after close = true
 /// - split send size = 16 KiB
@@ -76,6 +78,7 @@ const DEFAULT_SPLIT_SEND_SIZE: usize = 16 * KIB;
 #[derive(Debug, Clone)]
 pub struct Config {
     max_connection_receive_window: Option<usize>,
+    stream_receive_window: Option<usize>,
     max_num_streams: usize,
     read_after_close: bool,
     split_send_size: usize,
@@ -86,7 +89,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            max_connection_receive_window: Some(GIB),
+            max_connection_receive_window: Some(DEFAULT_CONNECTION_RECEIVE_WINDOW),
+            stream_receive_window: None,
             max_num_streams: 512,
             read_after_close: true,
             split_send_size: DEFAULT_SPLIT_SEND_SIZE,
@@ -105,38 +109,74 @@ impl Config {
     pub fn builder() -> ConfigBuilder {
         ConfigBuilder::default()
     }
+
+    /// Returns the initial per-stream window size.
+    ///
+    /// When [`ConfigBuilder::stream_receive_window`] is set, every stream starts
+    /// with that fixed window and auto-tuning is disabled. Otherwise streams
+    /// start at [`DEFAULT_CREDIT`] and auto-tune up to the connection budget.
+    pub(crate) fn stream_window(&self) -> u32 {
+        self.stream_receive_window
+            .map(|n| n as u32)
+            .unwrap_or(DEFAULT_CREDIT)
+    }
 }
 
 /// The error returned when a [`Config`] cannot be built.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
-    /// The configured `max_connection_receive_window` is smaller than
-    /// `256 KiB * max_num_streams`, leaving some streams less than the default
-    /// window.
-    ReceiveWindowTooSmall {
-        /// The configured total receive window, in bytes.
+    /// The configured `max_connection_receive_window` is zero, which would
+    /// permanently block any received data.
+    ReceiveWindowZero,
+    /// The configured `max_connection_receive_window` does not fit in the
+    /// 32-bit credit field of a `WindowUpdate` frame.
+    ReceiveWindowTooLarge {
+        /// The configured connection receive window, in bytes.
         max_connection_receive_window: usize,
-        /// The configured maximum number of streams.
-        max_num_streams: usize,
-        /// The minimum total receive window required for `max_num_streams`, in
-        /// bytes.
-        min_required: usize,
+        /// The maximum supported connection receive window, in bytes.
+        max_supported: usize,
+    },
+    /// The configured `stream_receive_window` is zero, which would permanently
+    /// block any received data on every stream.
+    StreamReceiveWindowZero,
+    /// The configured `stream_receive_window` does not fit in the 32-bit
+    /// credit field of a `WindowUpdate` frame.
+    StreamReceiveWindowTooLarge {
+        /// The configured stream receive window, in bytes.
+        stream_receive_window: usize,
+        /// The maximum supported stream receive window, in bytes.
+        max_supported: usize,
     },
 }
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ConfigError::ReceiveWindowTooSmall {
+            ConfigError::ReceiveWindowZero => {
+                write!(
+                    f,
+                    "`max_connection_receive_window` must be greater than zero"
+                )
+            }
+            ConfigError::ReceiveWindowTooLarge {
                 max_connection_receive_window,
-                max_num_streams,
-                min_required,
+                max_supported,
             } => write!(
                 f,
-                "`max_connection_receive_window` ({max_connection_receive_window} bytes) is smaller \
-                 than the {min_required} bytes required to give each of the {max_num_streams} \
-                 streams the default window size"
+                "`max_connection_receive_window` ({max_connection_receive_window} bytes) exceeds \
+                 the maximum supported window of {max_supported} bytes"
+            ),
+            ConfigError::StreamReceiveWindowZero => {
+                write!(f, "`stream_receive_window` must be greater than zero")
+            }
+            ConfigError::StreamReceiveWindowTooLarge {
+                stream_receive_window,
+                max_supported,
+            } => write!(
+                f,
+                "`stream_receive_window` ({stream_receive_window} bytes) exceeds \
+                 the maximum supported window of {max_supported} bytes"
             ),
         }
     }
@@ -151,41 +191,52 @@ pub struct ConfigBuilder {
 }
 
 impl ConfigBuilder {
-    /// Set the upper limit for the total receive window size across all streams
-    /// of a connection.
+    /// Set the connection-wide receive window shared by all streams.
     ///
-    /// Must be `>= 256 KiB * max_num_streams` to allow each stream at least the
-    /// default window size; otherwise [`build`](Self::build) fails.
+    /// This is the hard bound on the total number of bytes that may be in
+    /// flight or buffered for this connection: every `DATA` frame consumes
+    /// both its stream's window and this connection window, and application
+    /// reads replenish both. Per-stream windows remain fairness caps, so the
+    /// sum of stream windows may exceed this budget without increasing memory
+    /// usage.
     ///
     /// The window of a stream starts at 256 KiB and is increased (auto-tuned)
     /// based on the connection's round-trip time and the stream's bandwidth
-    /// (striving for the bandwidth-delay-product).
+    /// (striving for the bandwidth-delay-product), bounded by this connection
+    /// budget.
     ///
-    /// Set to `None` to disable limit, i.e. allow each stream to grow receive
-    /// window based on connection's round-trip time and stream's bandwidth
-    /// without limit.
+    /// Both peers must configure the same value: a peer uses its local value as
+    /// its initial connection send window. A mismatch can cause protocol errors.
+    ///
+    /// Must be greater than zero and at most `u32::MAX`; otherwise
+    /// [`build`](Self::build) fails. Set to `None` to disable the
+    /// connection-level limit entirely (per-stream windows still apply).
     ///
     /// ## DOS attack mitigation
     ///
-    /// A remote node (attacker) might trick the local node (target) into
-    /// allocating large stream receive windows, trying to make the local
-    /// node run out of memory.
-    ///
-    /// This attack is difficult, as the local node only increases the stream
-    /// receive window up to 2x the bandwidth-delay-product, where bandwidth
-    /// is the amount of bytes read, not just received. In other words, the
-    /// attacker has to send (and have the local node read) significant
-    /// amount of bytes on a stream over a long period of time to increase the
-    /// stream receive window. E.g. on a 60ms 10Gbit/s connection the
-    /// bandwidth-delay-product is ~75 MiB and thus the local node will at
-    /// most allocate ~150 MiB (2x bandwidth-delay-product) per stream.
-    ///
-    /// Despite the difficulty of the attack one should choose a reasonable
-    /// `max_connection_receive_window` to protect against this attack,
-    /// especially since an attacker might use more than one stream per
-    /// connection.
+    /// A remote node (attacker) might open many streams or send large bursts
+    /// trying to make the local node run out of memory. Because every stream's
+    /// data draws from this single connection-wide budget, the attacker cannot
+    /// multiply the receiver's buffering by opening more streams. Choose a
+    /// value consistent with the local memory budget.
     pub fn max_connection_receive_window(mut self, n: Option<usize>) -> Self {
         self.config.max_connection_receive_window = n;
+        self
+    }
+
+    /// Set a fixed per-stream receive window shared by every stream.
+    ///
+    /// When set, each stream starts with this receive and send window and
+    /// per-stream auto-tuning is disabled. The connection-wide window still
+    /// bounds the total bytes in flight or buffered across all streams, so the
+    /// sum of per-stream windows may exceed the connection budget.
+    ///
+    /// Both peers must configure the same value. Must be greater than zero and
+    /// at most `u32::MAX`; otherwise [`build`](Self::build) fails. Set to
+    /// `None` (the default) to start at 256 KiB and auto-tune up to the
+    /// connection budget.
+    pub fn stream_receive_window(mut self, n: Option<usize>) -> Self {
+        self.config.stream_receive_window = n;
         self
     }
 
@@ -246,21 +297,33 @@ impl ConfigBuilder {
 
     /// Builds the [`Config`], validating it.
     ///
-    /// Returns [`ConfigError::ReceiveWindowTooSmall`] if the configured
-    /// `max_connection_receive_window` cannot give every stream the default
-    /// window size.
+    /// Returns a [`ConfigError`] if either receive window is zero or exceeds
+    /// the 32-bit `WindowUpdate` credit range.
     pub fn build(self) -> std::result::Result<Config, ConfigError> {
-        let max_num_streams = self.config.max_num_streams;
-        let min_required = max_num_streams.saturating_mul(DEFAULT_CREDIT as usize);
+        if let Some(window) = self.config.max_connection_receive_window {
+            if window == 0 {
+                return Err(ConfigError::ReceiveWindowZero);
+            }
+            let max_supported = u32::MAX as usize;
+            if window > max_supported {
+                return Err(ConfigError::ReceiveWindowTooLarge {
+                    max_connection_receive_window: window,
+                    max_supported,
+                });
+            }
+        }
 
-        if let Some(window) = self.config.max_connection_receive_window
-            && window < min_required
-        {
-            return Err(ConfigError::ReceiveWindowTooSmall {
-                max_connection_receive_window: window,
-                max_num_streams,
-                min_required,
-            });
+        if let Some(window) = self.config.stream_receive_window {
+            if window == 0 {
+                return Err(ConfigError::StreamReceiveWindowZero);
+            }
+            let max_supported = u32::MAX as usize;
+            if window > max_supported {
+                return Err(ConfigError::StreamReceiveWindowTooLarge {
+                    stream_receive_window: window,
+                    max_supported,
+                });
+            }
         }
 
         Ok(self.config)
@@ -282,14 +345,18 @@ impl quickcheck::Arbitrary for Config {
     fn arbitrary(g: &mut quickcheck::Gen) -> Self {
         use quickcheck::GenRange;
 
-        // Keep `max_num_streams * DEFAULT_CREDIT` representable on 32-bit targets.
-        let max_streams = (usize::MAX / DEFAULT_CREDIT as usize).min(u16::MAX as usize);
-        let max_num_streams = g.gen_range(0..max_streams);
-        let min_receive_window = DEFAULT_CREDIT as usize * max_num_streams;
+        let max_num_streams = g.gen_range(0..u16::MAX as usize);
+        // Keep generated windows within the 32-bit WindowUpdate range.
+        let max_receive_window = (16 * MIB).min(u32::MAX as usize);
 
         Config {
             max_connection_receive_window: if bool::arbitrary(g) {
-                Some(g.gen_range(min_receive_window..usize::MAX))
+                Some(g.gen_range(1..max_receive_window))
+            } else {
+                None
+            },
+            stream_receive_window: if bool::arbitrary(g) {
+                Some(g.gen_range(1..(4 * MIB).min(u32::MAX as usize)))
             } else {
                 None
             },
@@ -317,6 +384,7 @@ mod config_tests {
             built.max_connection_receive_window,
             default.max_connection_receive_window
         );
+        assert_eq!(built.stream_receive_window, default.stream_receive_window);
         assert_eq!(built.max_num_streams, default.max_num_streams);
         assert_eq!(built.read_after_close, default.read_after_close);
         assert_eq!(built.split_send_size, default.split_send_size);
@@ -325,52 +393,45 @@ mod config_tests {
     }
 
     #[test]
-    fn receive_window_too_small_is_an_error() {
-        let err = Config::builder()
+    fn connection_window_may_be_smaller_than_sum_of_stream_windows() {
+        let cfg = Config::builder()
             .max_num_streams(512)
-            .max_connection_receive_window(Some(512 * CREDIT - 1))
+            .max_connection_receive_window(Some(2 * CREDIT))
             .build()
-            .expect_err("window below `max_num_streams * DEFAULT_CREDIT` must fail");
+            .expect("connection budget is independent of max_num_streams");
+
+        assert_eq!(cfg.max_num_streams, 512);
+        assert_eq!(cfg.max_connection_receive_window, Some(2 * CREDIT));
+    }
+
+    #[test]
+    fn zero_connection_window_is_an_error() {
+        let err = Config::builder()
+            .max_connection_receive_window(Some(0))
+            .build()
+            .expect_err("zero connection window must fail");
+
+        assert_eq!(err, ConfigError::ReceiveWindowZero);
+    }
+
+    #[test]
+    fn oversized_connection_window_is_an_error() {
+        if usize::MAX <= u32::MAX as usize {
+            return;
+        }
+        let too_large = u32::MAX as usize + 1;
+        let err = Config::builder()
+            .max_connection_receive_window(Some(too_large))
+            .build()
+            .expect_err("window above u32::MAX must fail");
 
         assert_eq!(
             err,
-            ConfigError::ReceiveWindowTooSmall {
-                max_connection_receive_window: 512 * CREDIT - 1,
-                max_num_streams: 512,
-                min_required: 512 * CREDIT,
+            ConfigError::ReceiveWindowTooLarge {
+                max_connection_receive_window: too_large,
+                max_supported: u32::MAX as usize,
             }
         );
-    }
-
-    #[test]
-    fn minimum_window_is_accepted() {
-        let cfg = Config::builder()
-            .max_num_streams(512)
-            .max_connection_receive_window(Some(512 * CREDIT))
-            .build()
-            .expect("window of exactly `max_num_streams * DEFAULT_CREDIT` is valid");
-
-        assert_eq!(cfg.max_num_streams, 512);
-    }
-
-    #[test]
-    fn option_order_does_not_matter() {
-        // `64 MiB`/`256` streams is a valid combination that a sequential,
-        // validate-on-each-setter API would reject if the window was lowered
-        // before the stream count (the still-default 512 streams need 128 MiB).
-        let window = 256 * CREDIT;
-
-        let window_first = Config::builder()
-            .max_connection_receive_window(Some(window))
-            .max_num_streams(256)
-            .build();
-        let streams_first = Config::builder()
-            .max_num_streams(256)
-            .max_connection_receive_window(Some(window))
-            .build();
-
-        assert!(window_first.is_ok());
-        assert!(streams_first.is_ok());
     }
 
     #[test]
@@ -390,5 +451,37 @@ mod config_tests {
             .expect("valid config");
 
         assert_eq!(cfg.max_num_streams, 1);
+    }
+
+    #[test]
+    fn stream_window_is_configurable_and_validated() {
+        let window = 10 * MIB;
+        let cfg = Config::builder()
+            .stream_receive_window(Some(window))
+            .build()
+            .expect("valid config");
+        assert_eq!(cfg.stream_window(), window as u32);
+
+        assert_eq!(
+            Config::builder()
+                .stream_receive_window(Some(0))
+                .build()
+                .expect_err("zero stream window must fail"),
+            ConfigError::StreamReceiveWindowZero
+        );
+
+        if usize::MAX > u32::MAX as usize {
+            let too_large = u32::MAX as usize + 1;
+            assert_eq!(
+                Config::builder()
+                    .stream_receive_window(Some(too_large))
+                    .build()
+                    .expect_err("oversized stream window must fail"),
+                ConfigError::StreamReceiveWindowTooLarge {
+                    stream_receive_window: too_large,
+                    max_supported: u32::MAX as usize,
+                }
+            );
+        }
     }
 }
