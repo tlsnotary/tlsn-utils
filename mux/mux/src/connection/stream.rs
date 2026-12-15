@@ -13,7 +13,7 @@
 use crate::{
     Config,
     chunks::Chunks,
-    connection::{self, StreamCommand, StreamRegistry, UserId, rtt::Rtt},
+    connection::{self, ConnectionFlowController, StreamCommand, StreamRegistry, UserId, rtt::Rtt},
     frame::{Frame, header::StreamId},
 };
 use flow_control::FlowController;
@@ -69,6 +69,7 @@ pub struct Stream {
     user_id: UserId,
     conn: connection::Id,
     config: Arc<Config>,
+    conn_flow: Arc<ConnectionFlowController>,
     shared: Arc<Mutex<Shared>>,
     /// Declared before `sender` on purpose: fields are dropped in declaration
     /// order, and dropping `sender` is what signals `(id, None)` to the driver,
@@ -111,6 +112,7 @@ impl Stream {
         user_id: UserId,
         conn: connection::Id,
         config: Arc<Config>,
+        conn_flow: Arc<ConnectionFlowController>,
         sender: mpsc::Sender<StreamCommand>,
         shared: Arc<Mutex<Shared>>,
         registry: Arc<Mutex<StreamRegistry>>,
@@ -121,6 +123,7 @@ impl Stream {
             user_id,
             conn,
             config,
+            conn_flow,
             sender,
             shared,
             registry,
@@ -266,6 +269,8 @@ impl AsyncRead for Stream {
         }
 
         if n > 0 {
+            drop(shared);
+            self.conn_flow.on_consumed(n);
             log::trace!("{}: read {} bytes", self, n);
             return Poll::Ready(Ok(n));
         }
@@ -311,7 +316,7 @@ impl AsyncWrite for Stream {
                 return Poll::Ready(Err(self.write_zero_err()));
             }
             if shared.send_window() == 0 {
-                log::trace!("{}: no more credit left", self);
+                log::trace!("{}: no more stream credit left", self);
                 shared.writer = Some(cx.waker().clone());
                 return Poll::Pending;
             }
@@ -323,8 +328,20 @@ impl AsyncWrite for Stream {
                 k,
                 self.config.split_send_size.try_into().unwrap_or(u32::MAX),
             );
-            shared.consume_send_window(k);
-            Vec::from(&buf[..k as usize])
+            if k == 0 {
+                // A zero-length write consumes no credit on either level.
+                Vec::new()
+            } else {
+                let k = self.conn_flow.try_consume_send(k as usize);
+                if k == 0 {
+                    log::trace!("{}: no connection credit left", self);
+                    shared.writer = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let k = k as u32;
+                shared.consume_send_window(k);
+                Vec::from(&buf[..k as usize])
+            }
         };
         let n = body.len();
         let mut frame = Frame::data(stream_id, body).expect("body <= u32::MAX");
@@ -420,19 +437,12 @@ impl Shared {
         initial_state: State,
         receive_window: u32,
         send_window: u32,
-        accumulated_max_stream_windows: Arc<Mutex<usize>>,
         rtt: Rtt,
         config: Arc<Config>,
     ) -> Self {
         Shared {
             state: initial_state,
-            flow_controller: FlowController::new(
-                receive_window,
-                send_window,
-                accumulated_max_stream_windows,
-                rtt,
-                config,
-            ),
+            flow_controller: FlowController::new(receive_window, send_window, rtt, config),
             buffer: Chunks::new(),
             reader: None,
             writer: None,
@@ -519,7 +529,7 @@ impl Shared {
         self.flow_controller.consume_send_window(i)
     }
 
-    pub(crate) fn increase_send_window_by(&mut self, i: u32) {
+    pub(crate) fn increase_send_window_by(&mut self, i: u32) -> bool {
         self.flow_controller.increase_send_window_by(i)
     }
 

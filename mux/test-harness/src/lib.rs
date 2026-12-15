@@ -152,7 +152,8 @@ impl Arbitrary for TestConfig {
         let max_num_streams = 512;
 
         let max_connection_receive_window = if bool::arbitrary(g) {
-            Some(g.gen_range(max_num_streams * (tlsn_mux::DEFAULT_CREDIT as usize)..usize::MAX))
+            // Vary the shared budget independently of the stream count.
+            Some(g.gen_range(tlsn_mux::DEFAULT_CREDIT as usize..16 * 1024 * 1024))
         } else {
             None
         };

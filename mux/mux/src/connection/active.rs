@@ -29,6 +29,7 @@ use super::{
     Id, UserId,
     cleanup::Cleanup,
     closing::Closing,
+    flow_control::ConnectionFlowController,
     rtt,
     stream::{self, State, Stream},
 };
@@ -72,7 +73,7 @@ pub(crate) struct StreamRegistry {
     driver_waker: Arc<AtomicWaker>,
     config: Arc<Config>,
     rtt: rtt::Rtt,
-    accumulated_max_stream_windows: Arc<Mutex<usize>>,
+    conn_flow: Arc<ConnectionFlowController>,
 }
 
 impl StreamRegistry {
@@ -80,7 +81,7 @@ impl StreamRegistry {
         id: Id,
         config: Arc<Config>,
         rtt: rtt::Rtt,
-        accumulated_max_stream_windows: Arc<Mutex<usize>>,
+        conn_flow: Arc<ConnectionFlowController>,
         new_receiver_tx: mpsc::UnboundedSender<
             TaggedStream<StreamId, mpsc::Receiver<StreamCommand>>,
         >,
@@ -96,7 +97,7 @@ impl StreamRegistry {
             driver_waker,
             config,
             rtt,
-            accumulated_max_stream_windows,
+            conn_flow,
         }
     }
 
@@ -221,6 +222,7 @@ impl StreamRegistry {
             user_id,
             self.id,
             self.config.clone(),
+            self.conn_flow.clone(),
             sender,
             shared,
             registry.clone(),
@@ -230,11 +232,11 @@ impl StreamRegistry {
 
     /// Create a fresh inactive `Shared` (not yet active on the wire).
     fn make_shared(&self) -> Arc<Mutex<stream::Shared>> {
+        let window = self.config.stream_window();
         Arc::new(Mutex::new(stream::Shared::new(
             State::Open,
-            crate::DEFAULT_CREDIT,
-            crate::DEFAULT_CREDIT,
-            self.accumulated_max_stream_windows.clone(),
+            window,
+            window,
             self.rtt.clone(),
             self.config.clone(),
         )))
@@ -324,6 +326,7 @@ pub(crate) struct Active<T> {
     socket: Fuse<frame::Io<T>>,
 
     registry: Arc<Mutex<StreamRegistry>>,
+    conn_flow: Arc<ConnectionFlowController>,
     stream_receivers: SelectAll<TaggedStream<StreamId, mpsc::Receiver<StreamCommand>>>,
     new_receiver_rx: mpsc::UnboundedReceiver<TaggedStream<StreamId, mpsc::Receiver<StreamCommand>>>,
     no_streams_waker: Option<Waker>,
@@ -380,15 +383,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
         let socket = frame::Io::new(id, socket).fuse();
         let config = Arc::new(cfg);
         let rtt = rtt::Rtt::new();
-        let accumulated_max_stream_windows = Arc::new(Mutex::new(0));
         let (new_receiver_tx, new_receiver_rx) = mpsc::unbounded();
         let driver_waker = Arc::new(AtomicWaker::new());
+        let conn_flow = Arc::new(ConnectionFlowController::new(&config, driver_waker.clone()));
         let traffic = Arc::new(Counters::default());
         let registry = Arc::new(Mutex::new(StreamRegistry::new(
             id,
             config.clone(),
             rtt,
-            accumulated_max_stream_windows,
+            conn_flow.clone(),
             new_receiver_tx,
             driver_waker.clone(),
         )));
@@ -398,6 +401,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
             traffic,
             socket,
             registry,
+            conn_flow,
             stream_receivers: SelectAll::default(),
             new_receiver_rx,
             no_streams_waker: None,
@@ -486,10 +490,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        let conn_update = self.conn_flow.take_pending_update().map(|credit| {
+            let frame: Frame<()> = Frame::window_update(CONNECTION_ID, credit).into();
+            frame
+        });
         self.pending_terminate
             .clone()
             .into_iter()
             .chain(pong)
+            .chain(conn_update)
             .chain(self.pending_write_frame.clone())
             .chain(owed_close)
             .collect::<PendingFrames>()
@@ -544,6 +553,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                     let mut hdr = Header::ping(nonce);
                     hdr.ack();
                     self.socket.start_send_unpin(Frame::new(hdr).into())?;
+                    continue;
+                }
+                if let Some(credit) = self.conn_flow.take_pending_update() {
+                    let frame: Frame<()> = Frame::window_update(CONNECTION_ID, credit).into();
+                    self.socket.start_send_unpin(frame)?;
                     continue;
                 }
                 if let Some(frame) = self.pending_write_frame.take() {
@@ -688,8 +702,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
         };
 
         log::trace!("{}: removing dropped stream {}", self.id, stream_id);
-        let frame = {
+        let (frame, unread) = {
             let mut shared = s.lock();
+            let unread = shared.buffer.len();
             let frame = match shared.update_state(self.id, stream_id, State::Closed) {
                 State::Open => {
                     let mut header = Header::data(stream_id, 0);
@@ -710,8 +725,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
             if let Some(w) = shared.writer.take() {
                 w.wake()
             }
-            frame
+            (frame, unread)
         };
+        drop(s);
+        // Buffered bytes are freed with the stream; return their connection
+        // receive credit so dropping an unread stream cannot permanently leak
+        // the shared budget.
+        self.conn_flow.on_consumed(unread);
 
         // The per-stream buffer/window is freed now (the map's `Arc` is gone).
         // The slot, however, is held until the owed close frame is flushed: it
@@ -778,10 +798,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
             }
 
             // An opening frame arrives before any window negotiation, so it
-            // cannot exceed the default credit.
-            if frame.body_len() > crate::DEFAULT_CREDIT {
+            // cannot exceed the configured initial stream credit.
+            if frame.body_len() > self.config.stream_window() {
                 log::error!(
-                    "{}/{}: opening frame exceeds default credit",
+                    "{}/{}: opening frame exceeds initial stream credit",
                     self.id,
                     stream_id
                 );
@@ -824,6 +844,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                 );
                 return Action::Terminate(Frame::protocol_error());
             }
+            if !self
+                .conn_flow
+                .try_consume_receive(frame.body_len() as usize)
+            {
+                log::error!(
+                    "{}/{}: frame body larger than connection receive window",
+                    self.id,
+                    stream_id
+                );
+                return Action::Terminate(Frame::protocol_error());
+            }
             if is_finish {
                 shared.update_state(self.id, stream_id, State::RecvClosed);
             }
@@ -840,32 +871,55 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
 
     fn on_window_update(&mut self, frame: &Frame<WindowUpdate>) -> Action {
         let stream_id = frame.header().stream_id();
+
+        if stream_id.is_session() {
+            self.conn_flow
+                .add_send_credit(frame.header().credit() as usize);
+            self.wake_all_stream_writers();
+            return Action::None;
+        }
+
         let mut registry = self.registry.lock();
 
         // An id we do not hold is one we have already released,
         // and this is a leftover the peer queued before it learned we were
         // done.
         if !registry.streams.contains_key(&stream_id) {
-            // Window updates for the session id are simply ignored.
-            if !stream_id.is_session() {
-                log::trace!(
-                    "{}/{}: window update for unknown stream",
-                    self.id,
-                    stream_id
-                );
-            }
+            log::trace!(
+                "{}/{}: window update for unknown stream",
+                self.id,
+                stream_id
+            );
             return Action::None;
         }
 
         if let Some(s) = registry.streams.get_mut(&stream_id) {
             let mut shared = s.lock();
-            shared.increase_send_window_by(frame.header().credit());
+            if !shared.increase_send_window_by(frame.header().credit()) {
+                log::error!(
+                    "{}/{}: window update overflows stream send window",
+                    self.id,
+                    stream_id
+                );
+                return Action::Terminate(Frame::protocol_error());
+            }
             if let Some(w) = shared.writer.take() {
                 w.wake()
             }
         }
 
         Action::None
+    }
+
+    /// Wake writers parked on connection-level send credit after a session
+    /// `WindowUpdate` increases the shared send window.
+    fn wake_all_stream_writers(&mut self) {
+        let registry = self.registry.lock();
+        for s in registry.streams.values() {
+            if let Some(w) = s.lock().writer.take() {
+                w.wake();
+            }
+        }
     }
 
     fn on_ping(&mut self, frame: &Frame<Ping>) -> Action {
