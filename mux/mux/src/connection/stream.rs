@@ -324,10 +324,7 @@ impl AsyncWrite for Stream {
                 shared.send_window(),
                 buf.len().try_into().unwrap_or(u32::MAX),
             );
-            let k = std::cmp::min(
-                k,
-                self.config.split_send_size.try_into().unwrap_or(u32::MAX),
-            );
+            let k = std::cmp::min(k, self.config.max_frame_size.try_into().unwrap_or(u32::MAX));
             if k == 0 {
                 // A zero-length write consumes no credit on either level.
                 Vec::new()

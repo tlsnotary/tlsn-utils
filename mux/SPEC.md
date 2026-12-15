@@ -58,7 +58,9 @@ Data frames carry stream payload. The Length field specifies the number of paylo
 **Constraints:**
 - Length MUST NOT exceed the receiver's available stream receive window.
 - Length MUST NOT exceed the receiver's available connection receive window.
-- Length MUST NOT exceed `1,048,576` bytes (1 MiB).
+- Length MUST NOT exceed the receiver's configured maximum frame size (16 KiB
+  by default). Both peers must configure compatible maximum frame sizes. The
+  absolute failsafe ceiling is `1,048,576` bytes (1 MiB).
 
 ### 3.2 Window Update Frame (Type 0x01)
 
@@ -315,7 +317,8 @@ Upon detecting a protocol violation, implementations MUST:
 |----------|-------|-------------|
 | Header Size | 14 bytes | Fixed frame header size |
 | Default Receive Window | 262,144 bytes (256 KiB) | Configurable initial per-stream receive window |
-| Max Frame Payload | 1,048,576 bytes (1 MiB) | Maximum Data frame payload |
+| Default Max Frame Payload | 16,384 bytes (16 KiB) | Configurable maximum Data frame payload |
+| Max Frame Payload Failsafe | 1,048,576 bytes (1 MiB) | Absolute upper bound for configured max frame size |
 | Default Connection Window | 4,194,304 bytes (4 MiB) | Shared connection-wide receive budget |
 
 ## 10. Security Considerations

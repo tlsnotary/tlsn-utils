@@ -127,7 +127,7 @@ fn concurrent_streams() {
         let n_streams = 256;
 
         let cfg = Config::builder()
-            .split_send_size(PAYLOAD_SIZE)
+            .max_frame_size(PAYLOAD_SIZE)
             .max_num_streams(n_streams)
             .build()
             .expect("valid config");
@@ -1703,7 +1703,7 @@ fn high_load_write_gating_no_lost_wakers_or_deadlock() {
     // Far more streams than the client's limit -> heavy slot churn.
     const TOTAL_STREAMS: usize = 256;
     const CLIENT_MAX_STREAMS: usize = 8;
-    // Two frames per stream (split_send_size is 16 KiB), kept under the
+    // Two frames per stream (max_frame_size is 16 KiB), kept under the
     // 128 KiB window-update threshold so no window updates (and thus no late
     // frames for an already-reaped stream) are emitted.
     const PAYLOAD: usize = 32 * 1024;
@@ -2335,7 +2335,11 @@ fn oversized_opening_frame_is_protocol_error() {
 
     let cap = DEFAULT_CREDIT as usize + 64 * 1024;
     let (mut peer, endpoint) = futures_ringbuf::Endpoint::pair(cap, cap);
-    let mut conn = Connection::new(endpoint, Config::default());
+    let cfg = Config::builder()
+        .max_frame_size(512 * 1024)
+        .build()
+        .expect("valid config");
+    let mut conn = Connection::new(endpoint, cfg);
 
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
@@ -2557,7 +2561,7 @@ fn configured_stream_window_sets_initial_per_stream_credit() {
     let cfg = Config::builder()
         .stream_receive_window(Some(STREAM_WINDOW))
         .max_connection_receive_window(Some(2 * STREAM_WINDOW))
-        .split_send_size(STREAM_WINDOW)
+        .max_frame_size(STREAM_WINDOW)
         .max_num_streams(4)
         .build()
         .expect("valid config");
@@ -2603,8 +2607,9 @@ fn configured_stream_window_sets_initial_per_stream_credit() {
     assert_eq!(received, payload);
 }
 
-/// A single frame larger than the connection receive window is a protocol
-/// violation even when it fits within the stream's own 256 KiB window.
+/// A frame that exceeds the remaining connection receive window is a protocol
+/// violation even when it fits within the stream's own 256 KiB window and the
+/// configured max frame size.
 #[test]
 fn data_exceeding_connection_window_is_protocol_error() {
     let _ = env_logger::try_init();
@@ -2612,6 +2617,7 @@ fn data_exceeding_connection_window_is_protocol_error() {
     const BUDGET: usize = 64 * 1024;
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
+        .max_frame_size(BUDGET)
         .build()
         .expect("valid config");
     let (mut peer, endpoint) = futures_ringbuf::Endpoint::pair(1 << 20, 1 << 20);
@@ -2620,15 +2626,24 @@ fn data_exceeding_connection_window_is_protocol_error() {
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
 
-    let body = vec![0u8; BUDGET + 1];
-    let frame = raw_frame(
+    let first = vec![0u8; BUDGET / 2];
+    let first = raw_frame(
         TAG_DATA,
         FLAG_SYN,
-        body.len() as u32,
-        StreamId::new(b"bigconn"),
-        &body,
+        first.len() as u32,
+        StreamId::new(b"bigconn-a"),
+        &first,
     );
-    futures::executor::block_on(peer.write_all(&frame)).unwrap();
+    let second = vec![0u8; BUDGET / 2 + 1];
+    let second = raw_frame(
+        TAG_DATA,
+        FLAG_SYN,
+        second.len() as u32,
+        StreamId::new(b"bigconn-b"),
+        &second,
+    );
+    futures::executor::block_on(peer.write_all(&first)).unwrap();
+    futures::executor::block_on(peer.write_all(&second)).unwrap();
 
     for _ in 0..200 {
         let _ = conn.poll(&mut cx);

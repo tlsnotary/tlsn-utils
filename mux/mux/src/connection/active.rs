@@ -380,8 +380,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
     pub(super) fn new(socket: T, cfg: Config) -> Self {
         let id = Id::random();
         log::debug!("new connection: {id}");
-        let socket = frame::Io::new(id, socket).fuse();
         let config = Arc::new(cfg);
+        let socket = frame::Io::new(id, socket, config.max_frame_size).fuse();
         let rtt = rtt::Rtt::new();
         let (new_receiver_tx, new_receiver_rx) = mpsc::unbounded();
         let driver_waker = Arc::new(AtomicWaker::new());
