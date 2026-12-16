@@ -212,6 +212,7 @@ mod tests {
     fn controller(limit: usize) -> ConnectionFlowController {
         let config = Config::builder()
             .max_connection_receive_window(Some(limit))
+            .max_frame_size(limit)
             .build()
             .expect("valid config");
         ConnectionFlowController::new(&config, Arc::new(AtomicWaker::new()))

@@ -22,28 +22,23 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Maximum frame body length.
-///
-/// Limits the amount of bytes a remote can cause the local node to allocate at
-/// once when reading.
-///
-/// Chosen based on intuition in past iterations.
-const MAX_FRAME_BODY_LEN: usize = crate::MIB;
-
 /// A [`Stream`] and writer of [`Frame`] values.
 #[derive(Debug)]
 pub(crate) struct Io<T> {
     id: Id,
     io: T,
+    /// Maximum accepted data frame body size, capped by the global failsafe.
+    max_frame_size: usize,
     read_state: ReadState,
     write_state: WriteState,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Io<T> {
-    pub(crate) fn new(id: Id, io: T) -> Self {
+    pub(crate) fn new(id: Id, io: T, max_frame_size: usize) -> Self {
         Io {
             id,
             io,
+            max_frame_size: max_frame_size.min(crate::MAX_FRAME_SIZE),
             read_state: ReadState::Init,
             write_state: WriteState::Init,
         }
@@ -242,7 +237,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream for Io<T> {
 
                         let body_len = header.len().val() as usize;
 
-                        if body_len > MAX_FRAME_BODY_LEN {
+                        if body_len > this.max_frame_size {
                             return Poll::Ready(Some(Err(FrameDecodeError::FrameTooLarge(
                                 body_len,
                             ))));
@@ -392,7 +387,11 @@ mod tests {
         fn property(f: Frame<()>) -> bool {
             futures::executor::block_on(async move {
                 let id = crate::connection::Id::random();
-                let mut io = Io::new(id, futures::io::Cursor::new(Vec::new()));
+                let mut io = Io::new(
+                    id,
+                    futures::io::Cursor::new(Vec::new()),
+                    crate::MAX_FRAME_SIZE,
+                );
                 if io.send(f.clone()).await.is_err() {
                     return false;
                 }
@@ -411,5 +410,26 @@ mod tests {
         QuickCheck::new()
             .tests(10_000)
             .quickcheck(property as fn(Frame<()>) -> bool)
+    }
+
+    #[test]
+    fn rejects_data_frame_above_configured_max_before_body() {
+        let id = crate::connection::Id::random();
+        let max_frame_size = 16;
+        let mut wire = Vec::new();
+        let hdr: header::Header<()> =
+            header::Header::data(crate::StreamId::new(b"x"), max_frame_size as u32 + 1).into();
+        wire.extend_from_slice(&header::encode(&hdr));
+        // No body bytes are provided: rejection must happen from the header
+        // alone, before the decoder waits for or allocates the body.
+        let mut io = Io::new(id, futures::io::Cursor::new(wire), max_frame_size);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        let poll = futures::Stream::poll_next(Pin::new(&mut io), &mut cx);
+        assert!(matches!(
+            poll,
+            Poll::Ready(Some(Err(FrameDecodeError::FrameTooLarge(n))))
+                if n == max_frame_size + 1
+        ));
     }
 }

@@ -52,8 +52,8 @@ const DEFAULT_CONNECTION_RECEIVE_WINDOW: usize = 4 * MIB;
 
 pub type Result<T> = std::result::Result<T, ConnectionError>;
 
-/// Default maximum number of bytes a data frame might carry as its
-/// payload when being send. Larger Payloads will be split.
+/// Default maximum payload size of a data frame, on both send and receive.
+/// Larger writes are split into multiple frames.
 ///
 /// This implementation restricts the size to:
 ///
@@ -62,7 +62,14 @@ pub type Result<T> = std::result::Result<T, ConnectionError>;
 /// 3. Enable better interleaving of send and receive operations, as each is
 ///    carried out atomically instead of concurrently with its respective
 ///    counterpart.
-const DEFAULT_SPLIT_SEND_SIZE: usize = 16 * KIB;
+const DEFAULT_MAX_FRAME_SIZE: usize = 16 * KIB;
+
+/// Global failsafe upper bound on the maximum data frame payload size.
+///
+/// This caps the per-frame allocation a receiver can be made to perform even if
+/// misconfigured. It is the absolute ceiling for
+/// [`ConfigBuilder::max_frame_size`].
+pub const MAX_FRAME_SIZE: usize = MIB;
 
 /// Multiplexer configuration.
 ///
@@ -72,7 +79,7 @@ const DEFAULT_SPLIT_SEND_SIZE: usize = 16 * KIB;
 /// - stream receive window = auto-tuned from 256 KiB up to the connection window
 /// - max. number of streams = 512
 /// - read after close = true
-/// - split send size = 16 KiB
+/// - max frame size = 16 KiB
 /// - close sync = false
 /// - keep alive = false
 #[derive(Debug, Clone)]
@@ -81,7 +88,7 @@ pub struct Config {
     stream_receive_window: Option<usize>,
     max_num_streams: usize,
     read_after_close: bool,
-    split_send_size: usize,
+    max_frame_size: usize,
     pub(crate) close_sync: bool,
     keep_alive: bool,
 }
@@ -93,7 +100,7 @@ impl Default for Config {
             stream_receive_window: None,
             max_num_streams: 512,
             read_after_close: true,
-            split_send_size: DEFAULT_SPLIT_SEND_SIZE,
+            max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             close_sync: false,
             keep_alive: false,
         }
@@ -114,11 +121,18 @@ impl Config {
     ///
     /// When [`ConfigBuilder::stream_receive_window`] is set, every stream starts
     /// with that fixed window and auto-tuning is disabled. Otherwise streams
-    /// start at [`DEFAULT_CREDIT`] and auto-tune up to the connection budget.
+    /// start at [`DEFAULT_CREDIT`] capped by the connection window and
+    /// auto-tune up to the connection budget.
     pub(crate) fn stream_window(&self) -> u32 {
         self.stream_receive_window
             .map(|n| n as u32)
-            .unwrap_or(DEFAULT_CREDIT)
+            .unwrap_or_else(|| {
+                let default = match self.max_connection_receive_window {
+                    Some(window) => window.min(u32::MAX as usize) as u32,
+                    None => u32::MAX,
+                };
+                DEFAULT_CREDIT.min(default)
+            })
     }
 }
 
@@ -147,6 +161,31 @@ pub enum ConfigError {
         stream_receive_window: usize,
         /// The maximum supported stream receive window, in bytes.
         max_supported: usize,
+    },
+    /// The configured `max_frame_size` is zero, which would reject all
+    /// non-empty data frames.
+    MaxFrameSizeZero,
+    /// The configured `max_frame_size` exceeds the global failsafe limit.
+    MaxFrameSizeTooLarge {
+        /// The configured maximum frame payload size, in bytes.
+        max_frame_size: usize,
+        /// The maximum supported frame payload size, in bytes.
+        max_supported: usize,
+    },
+    /// The configured `max_frame_size` exceeds the connection receive window.
+    MaxFrameSizeExceedsConnectionWindow {
+        /// The configured maximum frame payload size, in bytes.
+        max_frame_size: usize,
+        /// The configured connection receive window, in bytes.
+        max_connection_receive_window: usize,
+    },
+    /// The configured `stream_receive_window` exceeds the connection receive
+    /// window.
+    StreamReceiveWindowExceedsConnectionWindow {
+        /// The configured stream receive window, in bytes.
+        stream_receive_window: usize,
+        /// The configured connection receive window, in bytes.
+        max_connection_receive_window: usize,
     },
 }
 
@@ -178,6 +217,33 @@ impl std::fmt::Display for ConfigError {
                 "`stream_receive_window` ({stream_receive_window} bytes) exceeds \
                  the maximum supported window of {max_supported} bytes"
             ),
+            ConfigError::MaxFrameSizeZero => {
+                write!(f, "`max_frame_size` must be greater than zero")
+            }
+            ConfigError::MaxFrameSizeTooLarge {
+                max_frame_size,
+                max_supported,
+            } => write!(
+                f,
+                "`max_frame_size` ({max_frame_size} bytes) exceeds \
+                 the maximum supported frame size of {max_supported} bytes"
+            ),
+            ConfigError::MaxFrameSizeExceedsConnectionWindow {
+                max_frame_size,
+                max_connection_receive_window,
+            } => write!(
+                f,
+                "`max_frame_size` ({max_frame_size} bytes) exceeds \
+                 `max_connection_receive_window` ({max_connection_receive_window} bytes)"
+            ),
+            ConfigError::StreamReceiveWindowExceedsConnectionWindow {
+                stream_receive_window,
+                max_connection_receive_window,
+            } => write!(
+                f,
+                "`stream_receive_window` ({stream_receive_window} bytes) exceeds \
+                 `max_connection_receive_window` ({max_connection_receive_window} bytes)"
+            ),
         }
     }
 }
@@ -196,9 +262,9 @@ impl ConfigBuilder {
     /// This is the hard bound on the total number of bytes that may be in
     /// flight or buffered for this connection: every `DATA` frame consumes
     /// both its stream's window and this connection window, and application
-    /// reads replenish both. Per-stream windows remain fairness caps, so the
-    /// sum of stream windows may exceed this budget without increasing memory
-    /// usage.
+    /// reads replenish both. Per-stream windows remain fairness caps: each
+    /// stream window is capped at this budget, while the sum of stream windows
+    /// may exceed it without increasing memory usage.
     ///
     /// The window of a stream starts at 256 KiB and is increased (auto-tuned)
     /// based on the connection's round-trip time and the stream's bandwidth
@@ -208,7 +274,8 @@ impl ConfigBuilder {
     /// Both peers must configure the same value: a peer uses its local value as
     /// its initial connection send window. A mismatch can cause protocol errors.
     ///
-    /// Must be greater than zero and at most `u32::MAX`; otherwise
+    /// Must be greater than zero, at most `u32::MAX`, and at least
+    /// [`max_frame_size`](Self::max_frame_size); otherwise
     /// [`build`](Self::build) fails. Set to `None` to disable the
     /// connection-level limit entirely (per-stream windows still apply).
     ///
@@ -229,12 +296,14 @@ impl ConfigBuilder {
     /// When set, each stream starts with this receive and send window and
     /// per-stream auto-tuning is disabled. The connection-wide window still
     /// bounds the total bytes in flight or buffered across all streams, so the
-    /// sum of per-stream windows may exceed the connection budget.
+    /// sum of per-stream windows may exceed the connection budget, but no
+    /// individual stream window may exceed it.
     ///
-    /// Both peers must configure the same value. Must be greater than zero and
-    /// at most `u32::MAX`; otherwise [`build`](Self::build) fails. Set to
-    /// `None` (the default) to start at 256 KiB and auto-tune up to the
-    /// connection budget.
+    /// Both peers must configure the same value. Must be greater than zero,
+    /// at most `u32::MAX`, and no larger than a configured
+    /// `max_connection_receive_window`; otherwise [`build`](Self::build)
+    /// fails. Set to `None` (the default) to start at 256 KiB (capped by the
+    /// connection window) and auto-tune up to the connection budget.
     pub fn stream_receive_window(mut self, n: Option<usize>) -> Self {
         self.config.stream_receive_window = n;
         self
@@ -270,10 +339,22 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set the max. payload size used when sending data frames. Payloads larger
-    /// than the configured max. will be split.
-    pub fn split_send_size(mut self, n: usize) -> Self {
-        self.config.split_send_size = n;
+    /// Set the maximum payload size of a data frame, in bytes.
+    ///
+    /// Writes larger than this are split into multiple frames, and inbound
+    /// data frames larger than this are rejected before their body is
+    /// allocated.
+    ///
+    /// Both peers must configure the same value: a frame exceeding the
+    /// receiver's configured limit is rejected as a protocol error, and the
+    /// value is not negotiated on the wire.
+    ///
+    /// Defaults to 16 KiB. Must be greater than zero, at most
+    /// [`MAX_FRAME_SIZE`] (1 MiB), and no larger than a configured
+    /// `max_connection_receive_window`; otherwise [`build`](Self::build)
+    /// fails.
+    pub fn max_frame_size(mut self, n: usize) -> Self {
+        self.config.max_frame_size = n;
         self
     }
 
@@ -298,7 +379,9 @@ impl ConfigBuilder {
     /// Builds the [`Config`], validating it.
     ///
     /// Returns a [`ConfigError`] if either receive window is zero or exceeds
-    /// the 32-bit `WindowUpdate` credit range.
+    /// the 32-bit `WindowUpdate` credit range, if `max_frame_size` is zero or
+    /// exceeds [`MAX_FRAME_SIZE`], or if `max_frame_size` or
+    /// `stream_receive_window` exceeds a configured connection receive window.
     pub fn build(self) -> std::result::Result<Config, ConfigError> {
         if let Some(window) = self.config.max_connection_receive_window {
             if window == 0 {
@@ -326,6 +409,32 @@ impl ConfigBuilder {
             }
         }
 
+        if self.config.max_frame_size == 0 {
+            return Err(ConfigError::MaxFrameSizeZero);
+        }
+        if self.config.max_frame_size > MAX_FRAME_SIZE {
+            return Err(ConfigError::MaxFrameSizeTooLarge {
+                max_frame_size: self.config.max_frame_size,
+                max_supported: MAX_FRAME_SIZE,
+            });
+        }
+        if let Some(window) = self.config.max_connection_receive_window {
+            if self.config.max_frame_size > window {
+                return Err(ConfigError::MaxFrameSizeExceedsConnectionWindow {
+                    max_frame_size: self.config.max_frame_size,
+                    max_connection_receive_window: window,
+                });
+            }
+            if let Some(stream_window) = self.config.stream_receive_window
+                && stream_window > window
+            {
+                return Err(ConfigError::StreamReceiveWindowExceedsConnectionWindow {
+                    stream_receive_window: stream_window,
+                    max_connection_receive_window: window,
+                });
+            }
+        }
+
         Ok(self.config)
     }
 }
@@ -348,21 +457,34 @@ impl quickcheck::Arbitrary for Config {
         let max_num_streams = g.gen_range(0..u16::MAX as usize);
         // Keep generated windows within the 32-bit WindowUpdate range.
         let max_receive_window = (16 * MIB).min(u32::MAX as usize);
+        let max_connection_receive_window = if bool::arbitrary(g) {
+            Some(g.gen_range(1..max_receive_window))
+        } else {
+            None
+        };
+        // Keep the generated config valid: the connection cap must fit at
+        // least one maximum-size frame.
+        let max_frame_size = match max_connection_receive_window {
+            Some(window) => g.gen_range(1..(window.min(MAX_FRAME_SIZE) + 1)),
+            None => g.gen_range(1..MAX_FRAME_SIZE),
+        };
+        let stream_receive_window = if bool::arbitrary(g) {
+            let upper = (4 * MIB).min(u32::MAX as usize);
+            let upper = match max_connection_receive_window {
+                Some(window) => upper.min(window),
+                None => upper,
+            };
+            Some(g.gen_range(1..(upper + 1)))
+        } else {
+            None
+        };
 
         Config {
-            max_connection_receive_window: if bool::arbitrary(g) {
-                Some(g.gen_range(1..max_receive_window))
-            } else {
-                None
-            },
-            stream_receive_window: if bool::arbitrary(g) {
-                Some(g.gen_range(1..(4 * MIB).min(u32::MAX as usize)))
-            } else {
-                None
-            },
+            max_connection_receive_window,
+            stream_receive_window,
             max_num_streams,
             read_after_close: bool::arbitrary(g),
-            split_send_size: g.gen_range(DEFAULT_SPLIT_SEND_SIZE..usize::MAX),
+            max_frame_size,
             close_sync: bool::arbitrary(g),
             keep_alive: bool::arbitrary(g),
         }
@@ -387,9 +509,75 @@ mod config_tests {
         assert_eq!(built.stream_receive_window, default.stream_receive_window);
         assert_eq!(built.max_num_streams, default.max_num_streams);
         assert_eq!(built.read_after_close, default.read_after_close);
-        assert_eq!(built.split_send_size, default.split_send_size);
+        assert_eq!(built.max_frame_size, default.max_frame_size);
         assert_eq!(built.close_sync, default.close_sync);
         assert_eq!(built.keep_alive, default.keep_alive);
+    }
+
+    #[test]
+    fn max_frame_size_is_configurable_and_validated() {
+        let cfg = Config::builder()
+            .max_frame_size(32 * KIB)
+            .build()
+            .expect("valid config");
+        assert_eq!(cfg.max_frame_size, 32 * KIB);
+
+        assert_eq!(
+            Config::builder()
+                .max_frame_size(MAX_FRAME_SIZE)
+                .build()
+                .expect("global failsafe is valid")
+                .max_frame_size,
+            MAX_FRAME_SIZE
+        );
+
+        assert_eq!(
+            Config::builder()
+                .max_frame_size(0)
+                .build()
+                .expect_err("zero frame size must fail"),
+            ConfigError::MaxFrameSizeZero
+        );
+
+        assert_eq!(
+            Config::builder()
+                .max_frame_size(MAX_FRAME_SIZE + 1)
+                .build()
+                .expect_err("frame size above failsafe must fail"),
+            ConfigError::MaxFrameSizeTooLarge {
+                max_frame_size: MAX_FRAME_SIZE + 1,
+                max_supported: MAX_FRAME_SIZE,
+            }
+        );
+    }
+
+    #[test]
+    fn max_frame_size_cannot_exceed_connection_window() {
+        let cfg = Config::builder()
+            .max_connection_receive_window(Some(16 * KIB))
+            .max_frame_size(16 * KIB)
+            .build()
+            .expect("frame size equal to connection window is valid");
+        assert_eq!(cfg.max_frame_size, 16 * KIB);
+        assert_eq!(cfg.max_connection_receive_window, Some(16 * KIB));
+
+        assert_eq!(
+            Config::builder()
+                .max_connection_receive_window(Some(8 * KIB))
+                .max_frame_size(16 * KIB)
+                .build()
+                .expect_err("frame size above connection window must fail"),
+            ConfigError::MaxFrameSizeExceedsConnectionWindow {
+                max_frame_size: 16 * KIB,
+                max_connection_receive_window: 8 * KIB,
+            }
+        );
+
+        Config::builder()
+            .max_connection_receive_window(None)
+            .max_frame_size(MAX_FRAME_SIZE)
+            .build()
+            .expect("disabled connection window is always valid");
     }
 
     #[test]
@@ -457,6 +645,7 @@ mod config_tests {
     fn stream_window_is_configurable_and_validated() {
         let window = 10 * MIB;
         let cfg = Config::builder()
+            .max_connection_receive_window(Some(window))
             .stream_receive_window(Some(window))
             .build()
             .expect("valid config");
@@ -483,5 +672,39 @@ mod config_tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn stream_window_cannot_exceed_connection_window() {
+        let cfg = Config::builder()
+            .max_connection_receive_window(Some(64 * KIB))
+            .stream_receive_window(Some(64 * KIB))
+            .build()
+            .expect("stream window equal to connection window is valid");
+        assert_eq!(cfg.stream_window(), 64 * KIB as u32);
+
+        assert_eq!(
+            Config::builder()
+                .max_connection_receive_window(Some(32 * KIB))
+                .stream_receive_window(Some(64 * KIB))
+                .build()
+                .expect_err("stream window above connection window must fail"),
+            ConfigError::StreamReceiveWindowExceedsConnectionWindow {
+                stream_receive_window: 64 * KIB,
+                max_connection_receive_window: 32 * KIB,
+            }
+        );
+
+        let cfg = Config::builder()
+            .max_connection_receive_window(Some(64 * KIB))
+            .build()
+            .expect("default stream window is capped by connection window");
+        assert_eq!(cfg.stream_window(), 64 * KIB as u32);
+
+        Config::builder()
+            .max_connection_receive_window(None)
+            .stream_receive_window(Some(10 * MIB))
+            .build()
+            .expect("disabled connection window is always valid");
     }
 }

@@ -213,6 +213,7 @@ fn cumulative_stream_data_cannot_exceed_connection_window() {
     const STREAM_BODY: usize = 200 * 1024;
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
+        .max_frame_size(256 * 1024)
         .max_num_streams(4)
         .build()
         .expect("valid config");
@@ -255,6 +256,7 @@ fn opening_frame_exceeding_configured_stream_window_is_protocol_error() {
     let cfg = Config::builder()
         .stream_receive_window(Some(stream_window))
         .max_connection_receive_window(Some(1024 * 1024))
+        .max_frame_size(128 * 1024)
         .build()
         .expect("valid config");
 
@@ -283,8 +285,8 @@ fn bogus_session_updates_are_ignored_or_clamped() {
     const BUDGET: usize = 64 * 1024;
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
-        .stream_receive_window(Some(256 * 1024))
-        .split_send_size(128 * 1024)
+        .stream_receive_window(Some(BUDGET))
+        .max_frame_size(BUDGET)
         .max_num_streams(4)
         .build()
         .expect("valid config");
@@ -339,7 +341,8 @@ fn accepts_exactly_budget_and_rejects_one_more_byte() {
     const BUDGET: usize = 64 * 1024;
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
-        .stream_receive_window(Some(256 * 1024))
+        .stream_receive_window(Some(BUDGET))
+        .max_frame_size(BUDGET)
         .build()
         .expect("valid config");
 
@@ -381,6 +384,7 @@ fn connection_update_only_after_half_budget_consumed() {
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
         .stream_receive_window(Some(BUDGET))
+        .max_frame_size(BUDGET)
         .build()
         .expect("valid config");
 
@@ -431,7 +435,7 @@ fn multiple_streams_aggregate_to_single_connection_update() {
     const BUDGET: usize = 64 * 1024;
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
-        .stream_receive_window(Some(128 * 1024))
+        .stream_receive_window(Some(BUDGET))
         .max_num_streams(4)
         .build()
         .expect("valid config");
@@ -485,6 +489,7 @@ fn partial_read_then_drop_refunds_only_unread_bytes() {
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
         .stream_receive_window(Some(BUDGET))
+        .max_frame_size(BUDGET)
         .build()
         .expect("valid config");
 
@@ -532,7 +537,7 @@ fn unread_stream_does_not_starve_other_streams_under_budget() {
     let cfg = Config::builder()
         .max_connection_receive_window(Some(2 * STREAM_WINDOW))
         .stream_receive_window(Some(STREAM_WINDOW))
-        .split_send_size(STREAM_WINDOW)
+        .max_frame_size(STREAM_WINDOW)
         .max_num_streams(4)
         .build()
         .expect("valid config");
@@ -666,8 +671,8 @@ fn session_update_wakes_all_writers_blocked_on_connection_credit() {
     const BUDGET: usize = 16 * 1024;
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
-        .stream_receive_window(Some(32 * 1024))
-        .split_send_size(16 * 1024)
+        .stream_receive_window(Some(BUDGET))
+        .max_frame_size(16 * 1024)
         .max_num_streams(8)
         .build()
         .expect("valid config");
@@ -724,7 +729,7 @@ fn stream_update_wakes_stream_credit_writer_after_session_update() {
     let cfg = Config::builder()
         .max_connection_receive_window(Some(1024 * 1024))
         .stream_receive_window(Some(STREAM_WINDOW))
-        .split_send_size(STREAM_WINDOW)
+        .max_frame_size(STREAM_WINDOW)
         .max_num_streams(4)
         .build()
         .expect("valid config");
@@ -792,6 +797,7 @@ fn pending_connection_update_is_flushed_during_graceful_close() {
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
         .stream_receive_window(Some(BUDGET))
+        .max_frame_size(BUDGET)
         .build()
         .expect("valid config");
 
@@ -879,7 +885,7 @@ fn randomized_flow_control_model_preserves_budget_and_windows() {
         let cfg = Config::builder()
             .max_connection_receive_window(Some(BUDGET))
             .stream_receive_window(Some(STREAM_WINDOW))
-            .split_send_size(4 * 1024)
+            .max_frame_size(4 * 1024)
             .max_num_streams(8)
             .build()
             .expect("valid config");
@@ -1160,14 +1166,14 @@ fn overflowing_stream_window_update_is_protocol_error() {
 }
 
 #[test]
-fn fixed_stream_window_smaller_than_split_size_chunks_writes() {
+fn fixed_stream_window_smaller_than_max_frame_size_chunks_writes() {
     let _ = env_logger::try_init();
 
     const STREAM_WINDOW: usize = 4 * 1024;
     let cfg = Config::builder()
         .max_connection_receive_window(Some(64 * 1024))
         .stream_receive_window(Some(STREAM_WINDOW))
-        .split_send_size(16 * 1024)
+        .max_frame_size(16 * 1024)
         .max_num_streams(4)
         .build()
         .expect("valid config");
@@ -1252,12 +1258,12 @@ fn randomized_shared_fixed_config_transfers_exactly() {
         let mut rng = Lcg(seed);
         let stream_window = 1024 + rng.next(32 * 1024) as usize;
         let conn_window = stream_window + rng.next((3 * stream_window) as u32 + 1) as usize;
-        let split_size = 512 + rng.next(16 * 1024) as usize;
+        let max_frame_size = (512 + rng.next(16 * 1024) as usize).min(conn_window);
 
         let cfg = Config::builder()
             .max_connection_receive_window(Some(conn_window))
             .stream_receive_window(Some(stream_window))
-            .split_send_size(split_size)
+            .max_frame_size(max_frame_size)
             .max_num_streams(4)
             .build()
             .expect("valid config");
@@ -1429,6 +1435,7 @@ fn auto_tuning_cannot_grow_past_connection_budget() {
     const BUDGET: usize = 384 * 1024;
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
+        .max_frame_size(256 * 1024)
         .max_num_streams(4)
         .build()
         .expect("valid config");
@@ -1496,6 +1503,7 @@ fn close_sync_flushes_pending_connection_update_before_completing() {
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
         .stream_receive_window(Some(BUDGET))
+        .max_frame_size(BUDGET)
         .close_sync(true)
         .build()
         .expect("valid config");
@@ -1660,6 +1668,7 @@ fn control_frames_do_not_count_as_outbound_payload_traffic() {
     let cfg = Config::builder()
         .max_connection_receive_window(Some(BUDGET))
         .stream_receive_window(Some(BUDGET))
+        .max_frame_size(BUDGET)
         .build()
         .expect("valid config");
 
@@ -1707,7 +1716,7 @@ fn disabled_connection_window_ignores_session_updates() {
     let cfg = Config::builder()
         .max_connection_receive_window(None)
         .stream_receive_window(Some(STREAM_WINDOW))
-        .split_send_size(STREAM_WINDOW)
+        .max_frame_size(STREAM_WINDOW)
         .max_num_streams(4)
         .build()
         .expect("valid config");
@@ -1746,7 +1755,7 @@ fn concurrent_multithreaded_streams_respect_shared_budget() {
         let cfg = Config::builder()
             .max_connection_receive_window(Some(64 * 1024))
             .stream_receive_window(Some(16 * 1024))
-            .split_send_size(8 * 1024)
+            .max_frame_size(8 * 1024)
             .max_num_streams(STREAMS + 2)
             .build()
             .expect("valid config");

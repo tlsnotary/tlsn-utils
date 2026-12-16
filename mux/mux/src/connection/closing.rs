@@ -253,7 +253,7 @@ mod tests {
             crate::connection::Id(0),
             stream_receivers,
             pending_frames.into(),
-            frame::Io::new(crate::connection::Id(0), &mut socket).fuse(),
+            frame::Io::new(crate::connection::Id(0), &mut socket, crate::MAX_FRAME_SIZE).fuse(),
             false,
             false,
         );
